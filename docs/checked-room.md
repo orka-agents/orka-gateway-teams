@@ -180,7 +180,11 @@ It means the check is wired in. It says nothing about whether Graph access works
 ## Limits
 
 - An audience read has 4 seconds, including token acquisition. All three requests must
-  finish in that time.
+  finish in that time. The three requests share a single pending token acquisition per
+  check. A later check acquires its own token. Up to 32 checks can run at once.
+- A deadline or shutdown signals cancellation to the identity. The supplied managed
+  identity drains outstanding token requests under its own five-second timeout.
+  A late token cannot start a Graph read. Shutdown waits for that work to settle.
 - An approval for a reply lasts 2 seconds. If the bot token takes longer, the attempt returns
   `retryableError` and the next attempt checks again.
 - Someone can join between the check and the send. The gateway cannot recall a message or

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import type https from 'node:https';
 import test from 'node:test';
+import { createGraphIdentity } from '../src/auth/graph-identity.js';
 import type { GraphIdentity, PolicyRequestContext } from '../src/auth/graph-identity.js';
 import { createCheckedRoom, MAX_ROOM_READS, ROOM_CHECK_TIMEOUT_MS } from '../src/checked-room.js';
 import { createGraphRoomAudience } from '../src/graph-room-audience.js';
@@ -9,6 +10,7 @@ import type { GraphJsonRequest } from '../src/graph-room-audience.js';
 import { createGraphRoomReader, MAX_GRAPH_ROOM_RESPONSE_BYTES } from '../src/graph-room-reader.js';
 import type { GraphRoomReaderDependencies, GraphRoomReaderOptions } from '../src/graph-room-reader.js';
 import { ConfigurationError } from '../src/ingress/config.js';
+import { acaEnvironment, identityFixture } from './support/aca-identity.js';
 
 const tenantId = '11111111-1111-4111-8111-111111111111';
 const conversationId = '19:synthetic-group@thread.v2';
@@ -118,23 +120,27 @@ function transport(reply: (url: string) => Reply | Promise<Reply>, holdSocket = 
   return { request, calls };
 }
 
-function identityMock(token: () => unknown = () => 'synthetic-graph') {
+function identityMock(token: (context: PolicyRequestContext) => unknown = () => 'synthetic-graph', stop: () => unknown = () => {}) {
   const contexts: PolicyRequestContext[] = [];
   let closes = 0;
   const identity: GraphIdentity = {
     assertUsable() { if (closes) throw new Error('private-sentinel'); },
     async token(context) {
       contexts.push(context);
-      return await token() as string;
+      return await token(context) as string;
     },
-    async close() { closes++; },
+    async close() {
+      closes++;
+      await stop();
+    },
   };
   return { identity, contexts, closes: () => closes };
 }
 
-function fixture(reply: (url: string) => Reply | Promise<Reply> = roomReply, token?: () => unknown, holdSocket = false) {
+function fixture(reply: (url: string) => Reply | Promise<Reply> = roomReply, token?: (context: PolicyRequestContext) => unknown,
+  holdSocket = false, stop?: () => unknown) {
   const native = transport(reply, holdSocket);
-  const source = identityMock(token);
+  const source = identityMock(token, stop);
   const reader = createGraphRoomReader({ conversationId, identity: source.identity }, { request: native.request });
   return { ...source, reader, calls: native.calls };
 }
@@ -192,7 +198,7 @@ test('every check acquires access and reads Graph again', async () => {
   assert.equal(await room.check(userId), 'allow');
   assert.equal(await room.check(userId), 'allow');
   assert.equal(f.calls.length, 6);
-  assert.equal(f.contexts.length, 6);
+  assert.equal(f.contexts.length, 2);
   status = 503;
   assert.equal(await room.check(userId), 'retry');
   await f.reader.close();
@@ -332,14 +338,96 @@ test('a held read ends at the room deadline', async t => {
   const pending = assert.rejects(f.reader.getJson(read(chatUrl, controller.signal)), unavailable);
   const deadline = f.contexts[0]!.deadline;
   assert.equal(deadline >= started + ROOM_CHECK_TIMEOUT_MS && deadline <= performance.now() + ROOM_CHECK_TIMEOUT_MS, true);
-  assert.equal(f.contexts[0]!.signal, controller.signal);
+  assert.equal(f.contexts[0]!.signal.aborted, false);
   await turns();
   assert.equal(f.calls[0]!.outgoing.destroyed, false);
   t.mock.timers.tick(ROOM_CHECK_TIMEOUT_MS);
+  assert.equal(f.contexts[0]!.signal.aborted, true);
+  assert.equal(controller.signal.aborted, false);
   assert.equal(f.calls[0]!.outgoing.destroyed, true);
   await pending;
   held.open();
   await f.reader.close();
+});
+
+for (const action of ['cancel', 'deadline', 'close'] as const) test(`pending access acquisition receives the cancelled signal: ${action}`, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(roomReply, ({ signal }) => new Promise((_resolve, reject) => {
+    signal.addEventListener('abort', () => reject(new Error('private-sentinel')), { once: true });
+  }));
+  const controller = new AbortController();
+  const pending = assert.rejects(f.reader.getJson(read(chatUrl, controller.signal)), unavailable);
+  await turns();
+  assert.equal(f.contexts[0]!.signal.aborted, false);
+  if (action === 'cancel') controller.abort();
+  if (action === 'deadline') t.mock.timers.tick(ROOM_CHECK_TIMEOUT_MS);
+  const closing = action === 'close' ? f.reader.close() : undefined;
+  assert.equal(f.contexts[0]!.signal.aborted, true);
+  await pending;
+  await closing;
+  assert.equal(f.calls.length, 0);
+  await f.reader.close();
+  assert.equal(f.closes(), 1);
+});
+
+test('close ends an acquisition that only its identity can cancel', async () => {
+  const held = gate();
+  const f = fixture(roomReply, async () => { await held.opened; return 'synthetic-graph'; }, false, held.open);
+  const pending = assert.rejects(f.reader.getJson(read()), unavailable);
+  await turns();
+  await f.reader.close();
+  await pending;
+  assert.equal(f.closes(), 1);
+  assert.equal(f.calls.length, 0);
+});
+
+test('close waits for an acquisition that outlasts its identity', async () => {
+  const held = gate();
+  const f = fixture(roomReply, async () => { await held.opened; return 'synthetic-graph'; });
+  const pending = assert.rejects(f.reader.getJson(read()), unavailable);
+  let closed = false;
+  const closing = f.reader.close().then(() => { closed = true; });
+  await turns();
+  assert.equal(f.closes(), 1);
+  assert.equal(closed, false);
+  held.open();
+  await pending;
+  await closing;
+  assert.equal(f.calls.length, 0);
+});
+
+test('close reports an identity failure only after acquisitions drain', async () => {
+  const held = gate();
+  const f = fixture(roomReply, async () => { await held.opened; return 'synthetic-graph'; }, false, () => { throw new Error('synthetic close failure'); });
+  const pending = assert.rejects(f.reader.getJson(read()), unavailable);
+  let closed = false;
+  const closing = assert.rejects(f.reader.close(), { message: 'synthetic close failure' }).then(() => { closed = true; });
+  await turns();
+  assert.equal(f.closes(), 1);
+  assert.equal(closed, false);
+  held.open();
+  await pending;
+  await closing;
+  assert.equal(f.calls.length, 0);
+});
+
+test('close drains sockets before ending a pending acquisition through its identity', async () => {
+  const held = gate();
+  const tokens = [Promise.resolve(), held.opened];
+  const f = fixture(async url => { await held.opened; return roomReply(url); },
+    async () => { await tokens.shift(); return 'synthetic-graph'; }, true, held.open);
+  const pending = [chatUrl, membersUrl].map(url => assert.rejects(f.reader.getJson(read(url)), unavailable));
+  await turns();
+  assert.deepEqual(f.calls.map(call => call.url), [chatUrl]);
+  const closing = f.reader.close();
+  assert.equal(f.contexts[1]!.signal.aborted, true);
+  await turns();
+  assert.equal(f.closes(), 0);
+  f.calls[0]!.outgoing.socket.emit('close');
+  await Promise.all(pending);
+  await closing;
+  assert.equal(f.closes(), 1);
+  assert.equal(f.calls.length, 1);
 });
 
 test('close cancels reads and drains them before closing access', async () => {
@@ -375,4 +463,33 @@ test('bounds concurrent reads until held work drains', async () => {
   assert.equal(new Set(values).size, capacity);
   await f.reader.getJson(read());
   await f.reader.close();
+});
+
+test('a full read budget stays within the Graph identity capacity', async t => {
+  acaEnvironment(t);
+  const held = gate();
+  const resource = 'https://graph.microsoft.com/';
+  const local = await identityFixture(t, async (_req, res) => {
+    await held.opened;
+    res.end(JSON.stringify({ access_token: 'synthetic-graph', token_type: 'Bearer', resource, expires_on: Math.floor(Date.now() / 1000) + 3600 }));
+  });
+  const native = transport(roomReply);
+  const identity = createGraphIdentity(userId, { request: local.request });
+  const reader = createGraphRoomReader({ conversationId, identity }, { request: native.request });
+  const readAudience = createGraphRoomAudience({ tenantId, conversationId, getJson: reader.getJson });
+  const room = createCheckedRoom({ tenantId, conversationId, userIds: [userId], appIds: [botApp], readAudience });
+  const pending = Promise.all(Array.from({ length: MAX_ROOM_READS }, () => room.check(userId)));
+  try {
+    await turns();
+    assert.equal(local.stats.calls, MAX_ROOM_READS);
+    assert.equal(native.calls.length, 0);
+    held.open();
+    assert.deepEqual(await pending, Array(MAX_ROOM_READS).fill('allow'));
+    assert.equal(local.stats.calls, MAX_ROOM_READS);
+    assert.equal(native.calls.length, MAX_ROOM_READS * pinnedUrls.length);
+  } finally {
+    held.open();
+    await reader.close();
+  }
+  local.drained();
 });

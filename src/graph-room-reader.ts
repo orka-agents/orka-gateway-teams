@@ -36,7 +36,9 @@ const REQUEST_FIELDS = ['url', 'signal'] as const;
 export function createGraphRoomReader(options: GraphRoomReaderOptions, dependencies: GraphRoomReaderDependencies = {}): GraphRoomReader {
   const { urls, identity, request } = snapshotOptions(options, dependencies);
   const work = new Set<Promise<unknown>>();
+  const transports = new Set<Promise<unknown>>();
   const cancellations = new Set<() => void>();
+  const acquiring = new WeakMap<AbortSignal, Promise<string>>();
   let closing: Promise<void> | undefined;
 
   function assertUsable(): void {
@@ -58,14 +60,10 @@ export function createGraphRoomReader(options: GraphRoomReaderOptions, dependenc
         incoming?.destroy();
         outgoing?.destroy();
       };
-      const timer = setTimeout(abort, Math.max(0, context.deadline - performance.now()));
       const unsubscribe = subscribeAuditAbort(context.signal, abort);
-      cancellations.add(abort);
       const finish = () => {
         if (!requestClosed || !socketClosed) return;
-        clearTimeout(timer);
         unsubscribe();
-        cancellations.delete(abort);
         try {
           assertUsable();
           if (failed || !result || !eligible(context)) throw failure();
@@ -119,12 +117,24 @@ export function createGraphRoomReader(options: GraphRoomReaderOptions, dependenc
     });
   }
 
-  async function read(url: string, context: PolicyRequestContext): Promise<unknown> {
+  function acquire(check: AbortSignal, context: PolicyRequestContext): Promise<string> {
+    const current = acquiring.get(check);
+    if (current) return current;
+    const pending = identity.token(context);
+    acquiring.set(check, pending);
+    const release = () => { acquiring.delete(check); };
+    void pending.then(release, release);
+    return pending;
+  }
+
+  async function read(url: string, check: AbortSignal, context: PolicyRequestContext): Promise<unknown> {
     try {
-      const token = await identity.token(context);
+      const token = await acquire(check, context);
       assertUsable();
       if (!eligible(context) || typeof token !== 'string' || token.length > MAX_TOKEN_LENGTH || !BEARER_TOKEN.test(token)) throw failure();
-      return await get(url, token, context);
+      const transport = get(url, token, context);
+      transports.add(transport);
+      try { return await transport; } finally { transports.delete(transport); }
     } catch { throw failure(); }
   }
 
@@ -132,10 +142,20 @@ export function createGraphRoomReader(options: GraphRoomReaderOptions, dependenc
     try {
       assertUsable();
       const { url, signal } = snapshotRequest(input, urls);
-      const context = Object.freeze({ signal, deadline: performance.now() + ROOM_CHECK_TIMEOUT_MS });
-      if (work.size >= MAX_CONCURRENT_READS || !eligible(context)) throw failure();
-      const operation = read(url, context);
-      const release = () => { work.delete(operation); };
+      const deadline = performance.now() + ROOM_CHECK_TIMEOUT_MS;
+      if (work.size >= MAX_CONCURRENT_READS || !eligible({ signal, deadline })) throw failure();
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      const timer = setTimeout(cancel, ROOM_CHECK_TIMEOUT_MS);
+      const unsubscribe = subscribeAuditAbort(signal, cancel);
+      cancellations.add(cancel);
+      const operation = read(url, signal, Object.freeze({ signal: controller.signal, deadline }));
+      const release = () => {
+        clearTimeout(timer);
+        unsubscribe();
+        cancellations.delete(cancel);
+        work.delete(operation);
+      };
       work.add(operation);
       void operation.then(release, release);
       return operation;
@@ -144,8 +164,12 @@ export function createGraphRoomReader(options: GraphRoomReaderOptions, dependenc
 
   function close(): Promise<void> {
     if (!closing) {
-      closing = Promise.allSettled([...work]).then(() => identity.close());
-      for (const abort of cancellations) abort();
+      closing = Promise.allSettled([...transports]).then(async () => {
+        const released = (async () => identity.close())();
+        await Promise.allSettled([...work, released]);
+        return released;
+      });
+      for (const cancel of cancellations) cancel();
     }
     return closing;
   }
