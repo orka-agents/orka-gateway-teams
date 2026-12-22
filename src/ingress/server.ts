@@ -27,6 +27,8 @@ import { ConfigurationError, tlsVerificationEnabled, validateReceiverConfig } fr
 import type { ReceiverConfig } from './config.js';
 import type { AdmissionResult, IngressStore, ReplyRoute } from './types.js';
 import type { EventEnvelope } from '../protocol/types.js';
+import { isCheckedRoom } from '../checked-room.js';
+import type { CheckedRoom } from '../checked-room.js';
 
 export interface ReceiverDependencies { sdkCloud?: CloudEnvironment; fetchKeys?: (url: string, options: RequestInit) => Promise<Response>;
   botToken?: Token; providerPost?: ProviderPost; providerGet?: ProviderGet; certificateNetwork?: INetworkModule; managedIdentity?: ManagedIdentityDependencies }
@@ -40,7 +42,7 @@ export interface AdmissionSink { readonly scope: IngressStore['scope']; readonly
   exchange?(activity: unknown, context: ExchangeContext): Promise<ExchangeResponse>;
   cardAction?(activity: unknown, context: ExchangeContext): Promise<{ status: number; body: unknown }>;
   admit(event: Readonly<EventEnvelope>, route: Readonly<ReplyRoute>, context?: AdmissionContext): AdmissionResult | Promise<AdmissionResult> }
-export interface ReceiverOutbound { authority?: import('../storage/table/types.js').LeaseAuthority; interimDelivery?: boolean; meetingDrafts?: boolean; journal: DeliveryJournalPort; correlation?: SessionCorrelationPort; getRoute: (key: string) => ReplyRoute | undefined | Promise<ReplyRoute | undefined> }
+export interface ReceiverOutbound { readonly checkedRoom?: CheckedRoom; authority?: import('../storage/table/types.js').LeaseAuthority; interimDelivery?: boolean; meetingDrafts?: boolean; journal: DeliveryJournalPort; correlation?: SessionCorrelationPort; getRoute: (key: string) => ReplyRoute | undefined | Promise<ReplyRoute | undefined> }
 export type ReceiverOutbounds = ReceiverOutbound | { targets: readonly (ReceiverOutbound & { id: string })[] };
 export interface Receiver { port: number; stop(): Promise<void>; failed: Promise<never>; outbound?: DeliveryDispatcher; outbounds?: ReadonlyMap<string, DeliveryDispatcher> }
 export interface PreparedReceiver { start(sink: AdmissionSink, outbound?: ReceiverOutbounds, signal?: AbortSignal): Promise<Receiver> }
@@ -48,6 +50,7 @@ export interface PreparedReceiver { start(sink: AdmissionSink, outbound?: Receiv
 /** Call before owning any datastore. Preparation has no listener, CCA or live file descriptors. */
 export function prepareReceiver(input: ReceiverConfig, dependencies: ReceiverDependencies = {}): PreparedReceiver {
   const config = validateReceiverConfig(input);
+  if ('checkedRoom' in dependencies) throw new ConfigurationError();
   const deps = { ...dependencies, ...(dependencies.sdkCloud === undefined ? {} : { sdkCloud: { ...dependencies.sdkCloud } }),
     ...(dependencies.managedIdentity === undefined ? {} : { managedIdentity: { ...dependencies.managedIdentity } }) };
   let credential: { assertUsable(): void; createToken(): TokenCredentials['token'] } | undefined;
@@ -79,6 +82,7 @@ async function startPreparedReceiver(config: ReceiverConfig, sink: AdmissionSink
   credential: { assertUsable(): void; createToken(): TokenCredentials['token'] } | undefined, outbound?: ReceiverOutbounds, signal?: AbortSignal): Promise<Receiver> {
   if (signal?.aborted) throw new Error('Ingress startup failed');
   if (sink.scope.appId !== config.appId || sink.scope.tenantId !== config.tenantId) throw new Error('Invalid receiver configuration');
+  const checkedRoom = selectCheckedRoom(outbound, sink, config.tenantId);
   const recipients = new Set(config.recipientIds); const services = new Set(config.serviceUrls);
   let storageFailed = false; let fail!: (error: Error) => void;
   const healthy = () => !storageFailed && !signal?.aborted && tlsVerificationEnabled();
@@ -119,6 +123,7 @@ async function startPreparedReceiver(config: ReceiverConfig, sink: AdmissionSink
       claims.push(input.channelData.tenant.id);
     }
     if (!claims.length || claims.some((value) => value !== config.tenantId)) return { status: 403 };
+    if (checkedRoom !== undefined && input.type === 'invoke') return { status: 403 };
     if (input.type === 'invoke' && input.name === 'signin/tokenExchange' && sink.exchange) {
       const subject = readPolicySubject(input, config.tenantId);
       if (!record(input.channelData) || !record(input.channelData.tenant) || input.channelData.tenant.id !== config.tenantId ||
@@ -140,6 +145,17 @@ async function startPreparedReceiver(config: ReceiverConfig, sink: AdmissionSink
     const converted = convertActivity(input as unknown as Activity, { tenantId: config.tenantId, replyTarget: randomUUID() });
     if (converted.kind === 'invalid') return { status: 400 };
     if (converted.kind === 'ignored') return { status: 200, body: { status: 'ignored' } };
+    if (checkedRoom !== undefined) {
+      const { contextId, threadId, sender: requester } = converted.event;
+      try {
+        if (input.conversation.conversationType !== 'groupChat' || contextId !== checkedRoom.conversationId || threadId !== undefined ||
+            !checkedRoom.allowsSender(requester.id)) return { status: 403 };
+        const decision = await checkedRoom.check(requester.id, adapter.requestContext.signal);
+        if (!adapter.active || !healthy()) return { status: 503 };
+        if (decision === 'deny') return { status: 403 };
+        if (decision !== 'allow') return { status: 503 };
+      } catch { return { status: 503 }; }
+    }
     try {
       const base = { serviceUrl: input.serviceUrl, channelId: 'msteams' as const, bot: { id: input.recipient.id, role: 'bot' as const } };
       const id = converted.event.contextId; const tenantId = config.tenantId;
@@ -195,10 +211,11 @@ async function startPreparedReceiver(config: ReceiverConfig, sink: AdmissionSink
       if (!slots.length || slots.length > 32) throw new ConfigurationError();
       for (const slot of slots) {
         if (dispatchers.has(slot.id) || ('targets' in outbound && !/^[a-z][a-z0-9-]{0,62}$/u.test(slot.id))) throw new ConfigurationError();
-        dispatchers.set(slot.id, createDeliveryDispatcher({ ...slot,
+        dispatchers.set(slot.id, createDeliveryDispatcher({ ...slot, ...(checkedRoom === undefined ? {} : { checkedRoom }),
           scope: { appId: config.appId, tenantId: config.tenantId }, serviceUrls: config.serviceUrls, recipientIds: config.recipientIds, sender: 'targets' in outbound ? borrowed : shared }));
       }
       if (!('targets' in outbound)) dispatcher = dispatchers.get('');
+      if (checkedRoom !== undefined && dispatcher?.verifiedAudience !== true) throw new ConfigurationError();
       sink.bindControlSender?.(Object.freeze({ send: shared.send }));
     }
     await app.initialize();
@@ -215,6 +232,18 @@ async function startPreparedReceiver(config: ReceiverConfig, sink: AdmissionSink
   }
 }
 
+function selectCheckedRoom(outbound: ReceiverOutbounds | undefined, sink: AdmissionSink, tenantId: string): CheckedRoom | undefined {
+  if (outbound === undefined) return undefined;
+  if ('targets' in outbound) {
+    if ('checkedRoom' in outbound || outbound.targets.some(target => 'checkedRoom' in target)) throw new ConfigurationError();
+    return undefined;
+  }
+  if (!('checkedRoom' in outbound)) return undefined;
+  const room = outbound.checkedRoom;
+  if (!isCheckedRoom(room) || room.tenantId !== tenantId || outbound.meetingDrafts === true ||
+      sink.browser || sink.exchange || sink.cardAction || sink.bindControlSender) throw new ConfigurationError();
+  return room;
+}
 function controlRecipient(input: Record<string, unknown>): ControlRecipient | undefined {
   try { if (!record(input.from) || !record(input.conversation)) return undefined;
     return { id: identity(input.from.id), ...(input.conversation.conversationType === 'groupChat' ? { isTargeted: true as const } : {}) };

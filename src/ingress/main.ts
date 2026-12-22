@@ -39,6 +39,8 @@ import type { DeliveryJournalPort, JournalScope } from '../delivery/types.js';
 import { TableError } from '../storage/table/types.js';
 import { startOutboundServer } from '../outbound/server.js';
 import type { OutboundServer } from '../outbound/server.js';
+import { isCheckedRoom } from '../checked-room.js';
+import type { CheckedRoom } from '../checked-room.js';
 
 export interface IngressRuntime { port: number; done: Promise<void>; stop(): Promise<void>; outboundPort?: number }
 export type RecoveryReason = 'owner-or-epoch-mismatch' | 'already-unowned' | 'audit-or-storage-failed' | 'outcome-uncertain' | 'cancelled';
@@ -67,6 +69,7 @@ export interface IngressRuntimeDependencies extends ReceiverDependencies {
   tableRequest?: TableDependencies['request'];
   tableLeaseClock?: TableLeaseDependencies['leaseClock'];
   storageIdentity?: StorageIdentityDependencies;
+  readonly checkedRoom?: CheckedRoom;
 }
 export async function startIngressRuntime(config: RuntimeServeConfig, dependencies: IngressRuntimeDependencies = {}, signal?: AbortSignal): Promise<IngressRuntime> {
   if (!tlsVerificationEnabled()) throw new ConfigurationError();
@@ -90,7 +93,9 @@ export async function startIngressRuntime(config: RuntimeServeConfig, dependenci
   // Snapshot before any opening await; credentials and CA are prepared before
   // ownership, so neither can be reread through a live SQLite inode.
   const dbPath = sqlite?.dbPath; const scope = { ...selected.scope }; const policy = { ...selected.policy };
-  const deps = { ...dependencies };
+  const { checkedRoom, ...deps } = dependencies;
+  if ('checkedRoom' in dependencies && (!isCheckedRoom(checkedRoom) || checkedRoom.tenantId !== scope.tenantId ||
+      outbound === undefined || outbound.meetingDrafts === true)) throw new ConfigurationError();
   if (table && (deps.openIngressStore !== undefined || deps.openDeliveryJournal !== undefined)) throw new ConfigurationError();
   const prepared = prepareReceiver(receiverConfig, deps);
   const authorities: LeaseAuthority[] = []; const authorityLoss = new AbortController();
@@ -102,7 +107,7 @@ export async function startIngressRuntime(config: RuntimeServeConfig, dependenci
     }, lost: authorityLoss.signal,
   } : undefined;
   const client = createOrkaClient(scope, { bearerToken: selected.bearerToken,
-    ...(authority === undefined ? {} : { authority }),
+    ...(authority === undefined ? {} : { authority }), ...(checkedRoom === undefined ? {} : { checkedRoom }),
     ...(caFile === undefined ? {} : { ca: readCaBundle(caFile) }) });
   const storageProvider = table === undefined ? undefined : prepareTableProvider(table.storage.identity, deps);
   const abort = new AbortController(); let fatal = false; let closing: Promise<void> | undefined;
@@ -193,7 +198,7 @@ export async function startIngressRuntime(config: RuntimeServeConfig, dependenci
       journal === undefined ? undefined : { journal, ...(authority === undefined ? {} : { authority }), getRoute: (key) => ownedStore.getRoute(key),
         ...(outbound?.interimDelivery === undefined ? {} : { interimDelivery: outbound.interimDelivery }),
         ...(outbound?.meetingDrafts === undefined ? {} : { meetingDrafts: outbound.meetingDrafts }),
-        ...(correlation === undefined ? {} : { correlation }) }, abort.signal);
+        ...(correlation === undefined ? {} : { correlation }), ...(checkedRoom === undefined ? {} : { checkedRoom }) }, abort.signal);
     phase = 'startup'; assertStarting();
     if (outbound) { phase = 'outbound-listener'; api = await startOutboundServer(outbound, receiver.outbound!, journalScope, active); }
     phase = 'startup'; assertStarting();

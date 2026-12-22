@@ -23,6 +23,24 @@ export interface DeliveryPresentation {
  * Budgets the whole message; authorization, persistence and sending belong to the caller. */
 export type FormatDelivery = (delivery: Readonly<DeliveryRequest>, presentation?: Readonly<DeliveryPresentation>) => OutgoingTeamsMessage;
 
+export const MAX_CHECKED_REPLY_BYTES = 3000;
+
+export interface CheckedTeamsMessage {
+  type: 'message';
+  text: string;
+  textFormat: 'plain';
+  replyToId?: never;
+  recipient?: never;
+  attachments?: never;
+}
+
+export function formatCheckedDelivery(delivery: Readonly<DeliveryRequest>): CheckedTeamsMessage {
+  const { text } = delivery;
+  if (/^\p{White_Space}*$/u.test(text) || Buffer.byteLength(text, 'utf8') > MAX_CHECKED_REPLY_BYTES ||
+      /(?![\n\t‌‍])[\p{Cc}\p{Cf}\p{Co}\p{Cs}\p{Zl}\p{Zp}]/u.test(text)) throw new Error('Invalid checked reply.');
+  return { type: 'message', text, textFormat: 'plain' };
+}
+
 const MAX_FALLBACK_BYTES = 512;
 const segmenter = new Intl.Segmenter('en', { granularity: 'grapheme' });
 
