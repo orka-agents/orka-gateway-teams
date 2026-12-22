@@ -38,11 +38,14 @@ export async function startTargetOutboundServer(config: { host: string; port: nu
         typeof bearerToken !== 'string' || !bearerToken || bearerToken.length > 8192 || !/^[A-Za-z0-9._~+/-]+=*$/u.test(bearerToken) ||
         (interimDelivery !== undefined && typeof interimDelivery !== 'boolean') || (meetingDrafts !== undefined && typeof meetingDrafts !== 'boolean') ||
         (meetingDrafts === true && interimDelivery !== true)) throw new ConfigurationError();
+    const verifiedAudience = dispatcher.verifiedAudience === true;
+    if (verifiedAudience && (targets.length !== 1 || prefix !== '' || tasks !== undefined || meetingDrafts === true)) throw new ConfigurationError();
     prefixes.add(prefix); bearers.add(bearerToken);
     // Omit additive fields when off: older strict V1 controllers reject even false.
     return { prefix, dispatcher, scope: validateScope(target.scope), expected: digest(bearerToken),
       capabilities: { ...baselineCapabilities, capabilities: { ...baselineCapabilities.capabilities,
-        ...(interimDelivery === true ? { interimDelivery: true } : {}), ...(meetingDrafts === true ? { meetingDrafts: true } : {}) } } };
+        ...(interimDelivery === true ? { interimDelivery: true } : {}), ...(meetingDrafts === true ? { meetingDrafts: true } : {}),
+        ...(verifiedAudience ? { verifiedAudience: true } : {}) } } };
   });
   const healthy = () => slots.every(slot => slot.dispatcher.healthy);
   const starts = new WeakMap<Socket, number>(); const connectionTimers = new WeakMap<Socket, ReturnType<typeof setTimeout>>();

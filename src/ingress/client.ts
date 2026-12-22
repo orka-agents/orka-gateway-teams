@@ -5,10 +5,17 @@ import { reasonCode } from './types.js';
 import type { IngressScope, OrkaClient, OrkaPostPreparation, OrkaPostResult } from './types.js';
 import type { EventEnvelope } from '../protocol/types.js';
 import { grantRef } from '../accounts/grants.js';
+import { isCheckedRoom } from '../checked-room.js';
+import type { CheckedRoom } from '../checked-room.js';
 
-export function createOrkaClient(inputScope: Readonly<IngressScope>, options: { bearerToken: string; ca?: string | Buffer; timeoutMs?: number; delegatedGrant?: (event: EventEnvelope, signal?: AbortSignal) => Promise<string | undefined>; authority?: import('../storage/table/types.js').LeaseAuthority }): OrkaClient {
+const AUDIENCE_FRESH_MS = 2000;
+
+export function createOrkaClient(inputScope: Readonly<IngressScope>, options: { bearerToken: string; ca?: string | Buffer; timeoutMs?: number; delegatedGrant?: (event: EventEnvelope, signal?: AbortSignal) => Promise<string | undefined>; authority?: import('../storage/table/types.js').LeaseAuthority; checkedRoom?: CheckedRoom }): OrkaClient {
   const scope = validateScope(inputScope);
   const timeoutMs = integer(options.timeoutMs ?? 5000, 1, 2147483647);
+  const checkedRoom = options.checkedRoom;
+  if ('checkedRoom' in options && (!isCheckedRoom(checkedRoom) || checkedRoom.tenantId !== scope.tenantId || options.delegatedGrant !== undefined)) invalid();
+  const audience = checkedRoom === undefined ? undefined : createAudienceGate(checkedRoom, timeoutMs);
   const bearer = options.bearerToken;
   if (typeof bearer !== 'string' || !bearer || bearer.length > 8192 || !/^[A-Za-z0-9._~+/-]+=*$/u.test(bearer)) invalid();
   const ca = Buffer.isBuffer(options.ca) ? Buffer.from(options.ca) : options.ca;
@@ -24,12 +31,19 @@ export function createOrkaClient(inputScope: Readonly<IngressScope>, options: { 
     catch { return { kind: 'blocked', reason: 'invalid-event' }; }
   };
   return {
-    ...(options.delegatedGrant ? { prepare } : {}),
+    ...(audience ? { prepare: audience.prepare } : options.delegatedGrant ? { prepare } : {}),
     async post(input, signal, preparation) {
       let body: Buffer;
+      let expires = Infinity;
       let event: EventEnvelope;
       try { event = validateEvent(input); } catch { return { kind: 'blocked', reason: 'invalid-event' }; }
-      if (options.delegatedGrant) {
+      if (audience) {
+        const prepared = preparation ?? await audience.prepare(event, signal);
+        if (prepared.kind !== 'ready') return prepared;
+        const approved = audience.redeem(event, prepared);
+        if (!approved) return { kind: 'retry', reason: 'audience' };
+        ({ body, expires } = approved);
+      } else if (options.delegatedGrant) {
         const prepared = preparation ?? await prepare(event, signal);
         if (prepared.kind !== 'ready') return prepared;
         try { body = encode({ ...event, eventType: 'delegatedText', metadata: { ...event.metadata, gatewayGrantRef: grantRef(prepared.gatewayGrantRef) } }); }
@@ -56,6 +70,7 @@ export function createOrkaClient(inputScope: Readonly<IngressScope>, options: { 
         signal?.addEventListener('abort', abort, { once: true });
         try {
           if (options.authority && !options.authority.allowed()) { retry('lease'); return; }
+          if (performance.now() >= expires) { retry('audience'); return; }
           req = request(url, { method: 'POST', agent: false, ...(ca === undefined ? {} : { ca }), rejectUnauthorized: true,
             maxHeaderSize: 16 * 1024,
             headers: { authorization: `Bearer ${bearer}`, 'content-type': 'application/json', 'content-length': body.length, accept: 'application/json' },
@@ -63,7 +78,7 @@ export function createOrkaClient(inputScope: Readonly<IngressScope>, options: { 
             const status = response.statusCode ?? 0;
             if (status !== 202) {
               if (status === 409) finish({ kind: 'blocked', reason: 'conflict' });
-              else if ([400, 413, 415].includes(status)) finish({ kind: 'blocked', reason: 'invalid-event' });
+              else if ([400, 413, 415].includes(status) || (audience !== undefined && status === 403)) finish({ kind: 'blocked', reason: 'invalid-event' });
               else if (status >= 300 && status < 400) finish({ kind: 'blocked', reason: 'redirect' });
               else {
                 const delay = [429, 503].includes(status) ? retryAfter(response.headers['retry-after']) : undefined;
@@ -90,6 +105,39 @@ export function createOrkaClient(inputScope: Readonly<IngressScope>, options: { 
           if (signal?.aborted) abort();
         } catch { retry('network'); }
       });
+    },
+  };
+}
+
+function createAudienceGate(room: CheckedRoom, timeoutMs: number) {
+  const approvals = new WeakMap<object, { body: Buffer; expires: number }>();
+  const project = (event: Readonly<EventEnvelope>) => encode({ ...event, threadId: event.contextId });
+  return {
+    async prepare(input: Readonly<EventEnvelope>, signal?: AbortSignal): Promise<OrkaPostPreparation> {
+      let event: EventEnvelope;
+      try {
+        event = validateEvent(input);
+        if (event.accountId !== room.tenantId || event.contextId !== room.conversationId || event.threadId !== undefined ||
+            !room.allowsSender(event.sender.id)) invalid();
+      } catch { return { kind: 'blocked', reason: 'invalid-event' }; }
+      const controller = new AbortController(); const abort = () => controller.abort();
+      const timer = setTimeout(abort, timeoutMs); signal?.addEventListener('abort', abort, { once: true });
+      if (signal?.aborted) abort();
+      let decision: Awaited<ReturnType<CheckedRoom['check']>>;
+      try {
+        if (controller.signal.aborted) return { kind: 'retry', reason: 'cancelled' };
+        decision = await room.check(event.sender.id, controller.signal);
+        if (controller.signal.aborted) return { kind: 'retry', reason: signal?.aborted ? 'cancelled' : 'audience' };
+      } catch { return { kind: 'retry', reason: signal?.aborted ? 'cancelled' : 'audience' }; }
+      finally { clearTimeout(timer); signal?.removeEventListener('abort', abort); }
+      if (decision === 'deny') return { kind: 'blocked', reason: 'invalid-event' };
+      if (decision !== 'allow') return { kind: 'retry', reason: 'audience' };
+      const approval = { kind: 'ready' as const, gatewayGrantRef: '' };
+      approvals.set(approval, { body: project(event), expires: performance.now() + AUDIENCE_FRESH_MS }); return approval;
+    },
+    redeem(event: Readonly<EventEnvelope>, approval: object): { body: Buffer; expires: number } | undefined {
+      const approved = approvals.get(approval); approvals.delete(approval);
+      return approved?.body.equals(project(event)) ? approved : undefined;
     },
   };
 }

@@ -45,7 +45,7 @@ export interface RegistryRuntimeDependencies extends IngressRuntimeDependencies 
 }
 export async function startRegistryRuntime(input: RegistryConfig, dependencies: RegistryRuntimeDependencies = {}, signal?: AbortSignal): Promise<IngressRuntime> {
   const config = snapshotRegistry(input); const deps = { ...dependencies };
-  if (!config.directoryTable || !config.groupPolicyFile || !tlsVerificationEnabled() || deps.openIngressStore !== undefined || deps.openDeliveryJournal !== undefined) throw new ConfigurationError();
+  if ('checkedRoom' in dependencies || !config.directoryTable || !config.groupPolicyFile || !tlsVerificationEnabled() || deps.openIngressStore !== undefined || deps.openDeliveryJournal !== undefined) throw new ConfigurationError();
   if (signal?.aborted) throw new Error('Registry startup cancelled');
   const shared = config.targets[0]!; const key = config.sso ? readSigninKey(config.sso.keyFile) : undefined;
   let github: ReturnType<typeof createGitHub> | undefined;
