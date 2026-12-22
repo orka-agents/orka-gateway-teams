@@ -26,7 +26,7 @@ export function createDeliveryDispatcher(options: DispatcherOptions): DeliveryDi
   if ((interimDelivery !== undefined && typeof interimDelivery !== 'boolean') ||
       (meetingDrafts !== undefined && typeof meetingDrafts !== 'boolean') || (meetingDrafts === true && interimDelivery !== true)) throw new ConfigurationError();
   const scope = validateScope(options.scope);
-  if (checkedRoom !== undefined && (!isCheckedRoom(checkedRoom) || checkedRoom.tenantId !== scope.tenantId || meetingDrafts === true)) throw new ConfigurationError();
+  if ('checkedRoom' in options && (!isCheckedRoom(checkedRoom) || checkedRoom.tenantId !== scope.tenantId || meetingDrafts === true)) throw new ConfigurationError();
   const services = new Set(options.serviceUrls); const recipients = new Set(options.recipientIds);
   const work = new Set<Promise<DeliveryResponse>>(); const controllers = new Set<AbortController>();
   let healthy = true; let stopped = false; let stopping: Promise<void> | undefined;

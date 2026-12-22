@@ -209,10 +209,10 @@ test('a room check that ages during token acquisition cannot authorize the provi
   assert.deepEqual(await dispatcher.deliver(request), success); assert.equal(posts, 1); assert.equal(acquisitions, 2);
 });
 
-test('unbranded rooms, another tenant and meeting drafts are refused at construction', t => {
+test('unbranded or explicitly undefined rooms, another tenant and meeting drafts are refused at construction', t => {
   const f = fixture(t);
   const forged = { tenantId: scope.tenantId, conversationId, allowsSender: () => true, check: async () => 'allow' };
-  for (const checkedRoom of [forged, true, null]) {
+  for (const checkedRoom of [forged, true, null, undefined]) {
     assert.throws(() => f.create({ checkedRoom } as unknown as Partial<DispatcherOptions>), { message: 'Invalid ingress configuration' });
   }
   assert.throws(() => f.create({ checkedRoom: testRoom(otherSenderId, conversationId, senderId, () => 'allow') }), { message: 'Invalid ingress configuration' });

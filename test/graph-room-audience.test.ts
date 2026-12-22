@@ -79,6 +79,17 @@ test('normalizes Entra identities while preserving app identities', async () => 
   assert.deepEqual(audience.appIds, ['Example.Synthetic.App']);
 });
 
+for (const [name, id] of [['named', builtInApp], ['GUID-shaped', botApp]] as const) {
+  test(`keeps ${name} app identities that differ only by case distinct`, async () => {
+    const appIds = [id, id.toUpperCase()];
+    const f = fixture({ [appsUrl]: () => page(appIds.map(appId => installation(appId))) });
+    assert.deepEqual((await f.read(request())).appIds, appIds);
+    const options = { tenantId, conversationId, userIds: [firstUser, secondUser], readAudience: f.read };
+    assert.equal(await createCheckedRoom({ ...options, appIds }).check(firstUser), 'allow');
+    assert.equal(await createCheckedRoom({ ...options, appIds: [id] }).check(firstUser), 'deny');
+  });
+}
+
 test('issues three new reads for sequential and concurrent audiences', async () => {
   const f = fixture();
   await f.read(request());
@@ -226,7 +237,7 @@ for (const [name, extra] of [
   ['unexpanded app', { teamsApp: undefined }], ['null app', { teamsApp: null }], ['app without identity', { teamsApp: {} }],
   ['empty app identity', { teamsApp: { id: '' } }], ['padded app identity', { teamsApp: { id: ' synthetic' } }],
   ['app error', { teamsApp: { id: builtInApp, error: {} } }],
-  ['duplicate app', { teamsApp: { id: botApp.toUpperCase() } }],
+  ['duplicate app', { teamsApp: { id: botApp } }],
   ['duplicate installation', { id: `installation-${botApp}` }], ['missing installation', { id: undefined }],
   ['wrong app type', { teamsApp: { '@odata.type': '#microsoft.graph.teamsAppDefinition', id: builtInApp } }],
   ['wrong installation type', { '@odata.type': '#microsoft.graph.userScopeTeamsAppInstallation' }],

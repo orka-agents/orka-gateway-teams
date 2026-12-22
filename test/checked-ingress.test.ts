@@ -1,4 +1,5 @@
 import { startCheckedHost } from '../src/checked-host.js';
+import type { CheckedHostOptions } from '../src/checked-host.js';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -12,7 +13,7 @@ import { initializeDeliveryJournal } from '../src/delivery/journal.js';
 import { createOrkaClient } from '../src/ingress/client.js';
 import { ConfigurationError } from '../src/ingress/config.js';
 import type { ServeConfig } from '../src/ingress/config.js';
-import { startIngressRuntime } from '../src/ingress/main.js';
+import { StartupFailure, startIngressRuntime } from '../src/ingress/main.js';
 import type { IngressRuntime } from '../src/ingress/main.js';
 import { relayOne } from '../src/ingress/relay.js';
 import { prepareReceiver, startReceiver } from '../src/ingress/server.js';
@@ -321,4 +322,61 @@ test('checked host owns one reader and closes it on stop or failed startup', asy
   await runtime.stop();
   await runtime.done;
   assert.equal(closes, 2);
+});
+
+function hostIdentity(close: () => Promise<void> = async () => {}) {
+  const calls: string[] = [];
+  const identity = {
+    assertUsable() { calls.push('assertUsable'); },
+    async token() { calls.push('token'); return 'synthetic-graph'; },
+    close() { calls.push('close'); return close(); },
+  };
+  return { identity, calls };
+}
+const hostOptions = (patch: Record<string, unknown>) =>
+  ({ conversationId, userIds: [senderId], appIds: ['fixture-app'], ...patch }) as unknown as CheckedHostOptions;
+
+test('checked host closes its identity once when startup fails before the reader exists', async t => {
+  const f = storage(t);
+  for (const invalid of [undefined, '', '19:meeting_fixture@thread.v2', '19:fixture@thread.tacv2', `${conversationId}\n`]) {
+    let drained = false;
+    const { identity, calls } = hostIdentity(async () => { await sleep(5); drained = true; });
+    await assert.rejects(startCheckedHost(f.config, hostOptions({ conversationId: invalid, identity })), ConfigurationError);
+    assert.deepEqual(calls, ['close']); assert.equal(drained, true);
+  }
+  const { identity, calls } = hostIdentity();
+  await assert.rejects(startCheckedHost({ ...f.config, scope: undefined } as unknown as ServeConfig, hostOptions({ identity })));
+  assert.deepEqual(calls, ['close']);
+});
+
+test('checked host never invokes a method on an invalid identity', async t => {
+  const f = storage(t);
+  for (const id of [conversationId, 'invalid']) {
+    for (const identity of [undefined, null, 'identity', {}]) {
+      await assert.rejects(startCheckedHost(f.config, hostOptions({ conversationId: id, identity })), ConfigurationError);
+    }
+    for (const method of ['assertUsable', 'token', 'close']) {
+      const { identity, calls } = hostIdentity();
+      await assert.rejects(startCheckedHost(f.config, hostOptions({ conversationId: id, identity: { ...identity, [method]: undefined } })), ConfigurationError);
+      assert.deepEqual(calls, []);
+    }
+  }
+});
+
+test('checked host keeps the startup error when closing its identity fails', async t => {
+  const f = storage(t);
+  for (const close of [async () => { throw new Error('synthetic close failure'); }, () => { throw new Error('synthetic close failure'); }]) {
+    for (const patch of [{ conversationId: 'invalid' }, { userIds: [] }]) {
+      const { identity, calls } = hostIdentity(close);
+      await assert.rejects(startCheckedHost(f.config, hostOptions({ ...patch, identity })), ConfigurationError);
+      assert.deepEqual(calls, ['close']);
+    }
+    const { identity, calls } = hostIdentity(close);
+    await assert.rejects(startCheckedHost(f.config, hostOptions({ identity }), {}, AbortSignal.abort()), (error: unknown) => {
+      assert.ok(error instanceof StartupFailure);
+      assert.equal(error.reason, 'cancelled'); assert.equal(error.cleanupFailed, true);
+      return true;
+    });
+    assert.deepEqual(calls, ['close']);
+  }
 });

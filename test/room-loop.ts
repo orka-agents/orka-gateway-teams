@@ -164,6 +164,7 @@ async function run(): Promise<void> {
     return text;
   }
 
+  let progress: { body: string; receipt: string } | undefined;
   for (const kind of ['message', 'final'] as const) {
     const body = await readLine(`${kind} delivery`);
     const delivery = JSON.parse(body) as DeliveryRequest;
@@ -183,6 +184,13 @@ async function run(): Promise<void> {
       url: `${serviceUrl}v3/conversations/${encodeURIComponent(conversationId)}/activities`,
       message: { type: 'message', text: delivery.text, textFormat: 'plain' },
     }, `${kind} delivery must reach the checked room as plain text`);
+    if (kind === 'message') {
+      progress = { body, receipt: first };
+    } else {
+      assert.ok(progress);
+      assert.equal(await dispatch(progress.body), progress.receipt, 'the interim receipt must survive the final delivery');
+      assert.equal(sends.length, 2, 'replaying progress after final must not post again');
+    }
     await emit(first);
   }
 }

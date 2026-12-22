@@ -147,8 +147,8 @@ function parsePage(value: unknown, parse: (item: Record<string, unknown>) => str
     if (typeof recordId !== 'string' || !recordId || recordId.length > MAX_RECORD_ID_LENGTH || records.has(recordId)) throw failure();
     records.add(recordId);
     const id = parse(record);
-    if (found.has(id.toLowerCase())) throw failure();
-    found.add(id.toLowerCase());
+    if (found.has(id)) throw failure();
+    found.add(id);
     result.push(id);
   }
   return Object.freeze(result);
